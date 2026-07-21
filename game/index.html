@@ -37,6 +37,16 @@ canvas { display: block; }
     rgba(120,0,0,0) var(--hv-inner, 90%),
     rgba(120,0,0, var(--hv-alpha, 0)) 100%);
   opacity: 1; transition: background 0.15s linear; }
+/* Blood splatter — dark red gobs that flash over the screen edges when you're
+   wounded in melee, fading quickly. Driven by --blood-alpha from main.js. */
+#blood-overlay { position: fixed; inset: 0; pointer-events: none; z-index: 12;
+  opacity: var(--blood-alpha, 0);
+  background:
+    radial-gradient(ellipse 18% 22% at 12% 20%, rgba(90,0,0,0.85) 0%, rgba(90,0,0,0) 60%),
+    radial-gradient(ellipse 14% 16% at 82% 30%, rgba(110,0,0,0.8) 0%, rgba(110,0,0,0) 60%),
+    radial-gradient(ellipse 22% 14% at 30% 86%, rgba(80,0,0,0.8) 0%, rgba(80,0,0,0) 60%),
+    radial-gradient(ellipse 16% 20% at 70% 78%, rgba(100,0,0,0.8) 0%, rgba(100,0,0,0) 60%),
+    radial-gradient(ellipse 60% 60% at 50% 50%, rgba(60,0,0,0) 70%, rgba(60,0,0,0.5) 100%); }
 /* Breath = a BLUE vignette that closes in as you run low on air while swimming.
    Same mechanism as health, just a drowning-blue tint on its own layer. */
 #breath-vignette { position: fixed; inset: 0; pointer-events: none; z-index: 11;
@@ -83,6 +93,7 @@ canvas { display: block; }
 #status-line  { bottom: 14px; left: 50%; transform: translateX(-50%); }
 #health-line  { bottom: 46px; left: 50%; transform: translateX(-50%); color: var(--gold-br); }
 #rep-line     { bottom: 78px; left: 50%; transform: translateX(-50%); font-size: 12px; }
+#wind-line    { top: 70px; left: 50%; transform: translateX(-50%); font-size: 12px; color: #bfe0ef; }
 #rep-line .hostile { color: #e07a6a; } #rep-line .allied { color: #7ad08a; } #rep-line .neutral { color: var(--parch-dim); }
 #help-line    { bottom: 14px; left: 14px; font-size: 11px; color: var(--parch-dim); }
 /* Transient plunder/capture message — fades via JS-set opacity. */
@@ -137,9 +148,9 @@ canvas { display: block; }
 /* ---- MINIMAL UI: persistent chrome (title, music toggle, combat/status/help
    readouts) is HIDDEN by default and toggled on with [Tab]. Transient toasts +
    the contextual action prompt (which fades on its own) always show. ---- */
-#combat-line, #status-line, #help-line, #title-tag, #music-row, #health-line, #rep-line { display: none; }
+#combat-line, #status-line, #help-line, #title-tag, #music-row, #health-line, #rep-line, #wind-line { display: none; }
 body.hud-on #combat-line, body.hud-on #status-line, body.hud-on #help-line,
-body.hud-on #title-tag, body.hud-on #music-row, body.hud-on #health-line, body.hud-on #rep-line { display: block; }
+body.hud-on #title-tag, body.hud-on #music-row, body.hud-on #health-line, body.hud-on #rep-line, body.hud-on #wind-line { display: block; }
 </style>
 </head>
 <body>
@@ -161,6 +172,7 @@ body.hud-on #title-tag, body.hud-on #music-row, body.hud-on #health-line, body.h
 
 <div id="underwater-overlay"></div>
 <div id="health-vignette"></div>
+<div id="blood-overlay"></div>
 <div id="breath-vignette"></div>
 <div id="breath-warn">✦ Out of breath — get to a ship!</div>
 
@@ -178,7 +190,8 @@ body.hud-on #title-tag, body.hud-on #music-row, body.hud-on #health-line, body.h
   <div id="status-line" class="hud-chip"></div>
   <div id="health-line" class="hud-chip">❤ Health <b id="health-val">100</b></div>
   <div id="rep-line" class="hud-chip"></div>
-  <div id="help-line" class="hud-chip">WASD move · Space jump/swim · Shift dive · Sail alongside an enemy & walk aboard to plunder · P pause</div>
+  <div id="wind-line" class="hud-chip"></div>
+  <div id="help-line" class="hud-chip">WASD move · Space jump/swim · Shift dive · Sail alongside & walk aboard to plunder · G grapple · climb the hatch to go below decks · mind the sharks · P pause</div>
 </div>
 
 <div id="pause-menu" class="overlay">

@@ -108,6 +108,7 @@ export class Fleet {
       sailColor, flagColor: crew === 'pirate' ? 0x111111 : 0x333333,
       crewType: crew, loot: rollLoot(crew),
     });
+    ship.wind = this.wind; // sail with the global wind
     ship.update(0);
     this.ships.push(ship);
     this.combat.targets.push(ship);
@@ -157,6 +158,7 @@ export class Fleet {
     if (s.chestMesh) this.scene.remove(s.chestMesh);
     if (s.wheelMesh) this.scene.remove(s.wheelMesh);
     if (s.factionFlag) this.scene.remove(s.factionFlag);
+    if (s.floodWater) this.scene.remove(s.floodWater);
     if (s._debris) for (const d of s._debris) if (d.mesh) this.scene.remove(d.mesh);
     this.combat.targets = this.combat.targets.filter(t => t !== s);
     this.ais.delete(s);

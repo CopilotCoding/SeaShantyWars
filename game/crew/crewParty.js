@@ -10,22 +10,33 @@ import { crewComplement } from '../crews.js';
 // Civilians have ~1 weak hand; navy decks are a wall of musketmen + cutlasses.
 
 export class CrewParty {
-  constructor(scene, ship) {
+  // opts.friendly = a FRIENDLY crew (your own hands): they never attack the
+  // player, aren't "defenders" to clear, and just work the deck. opts.crewType
+  // overrides the appearance (player crew look like pirates by default).
+  constructor(scene, ship, opts = {}) {
     this.scene = scene;
     this.ship = ship;
+    this.friendly = !!opts.friendly;
+    this.crewType = opts.crewType || ship.crewType || 'pirate';
     this.members = [];
     this._spawn();
   }
 
   _spawn() {
-    const { melee, ranged } = crewComplement(this.ship.crewType, this.ship.spec);
+    // Friendly player crew use a fixed complement based on hull size (not faction
+    // resistance) — a working watch, not a boarding-defence wall.
+    const comp = this.friendly
+      ? this._friendlyComplement()
+      : crewComplement(this.ship.crewType, this.ship.spec);
+    const { melee, ranged } = comp;
     const beam = this.ship.spec.beam, length = this.ship.spec.length;
     // Scatter crew across the deck: ranged toward the stern/rails, melee forward
     // (so they rush boarders). A simple jittered grid keeps them spread out.
     const place = (kind, biasZ, captain = false) => {
       const x = (Math.random() * 2 - 1) * (beam * 0.32);
       const z = biasZ + (Math.random() * 2 - 1) * (length * 0.18);
-      const m = new CrewMember(this.scene, this.ship, { x, z }, kind, this.ship.crewType, captain);
+      const m = new CrewMember(this.scene, this.ship, { x, z }, kind, this.crewType, captain);
+      m.friendly = this.friendly;
       this.members.push(m);
       if (captain) this.captain = m;
       return m;
@@ -41,6 +52,44 @@ export class CrewParty {
     // Regular hands.
     for (let i = 0; i < meleeHands; i++) place('melee',  length * 0.08);
     for (let i = 0; i < ranged; i++)     place('ranged', -length * 0.22);
+
+    // ---- GUN CREW: one gunner posted AT each manned (upper-deck) cannon. They
+    // man their gun while no boarder is aboard; the moment the player sets foot on
+    // the deck they DISMOUNT and draw cutlasses to repel boarders, remounting the
+    // gun once the deck is clear of the player. Capped LOW so the total figure
+    // count across the whole fleet stays within the renderer's per-batch object
+    // budget (too many crew meshes overran the GPU object buffer). Friendly crew
+    // skip gunners (their own complement already mans the deck).
+    // Gun crew on BOTH decks now (the lower deck is walkable). Cap the total so
+    // the whole fleet's figure count stays within the renderer's object budget:
+    // a few from the upper battery + a couple from the lower.
+    const allGuns = this.ship.cannons || [];
+    const upperGuns = allGuns.filter(c => c.deck !== 'lower');
+    // Lower-deck gunners only on ships that actually HAVE a walkable lower deck to
+    // stand on (big hulls). Small ships have no hold, so no lower gun crew.
+    const lowerGuns = this.ship.hatchLocal ? allGuns.filter(c => c.deck === 'lower') : [];
+    const pickGuns = [...upperGuns.slice(0, 3), ...lowerGuns.slice(0, 2)];
+    for (const c of pickGuns) {
+      const m = new CrewMember(this.scene, this.ship,
+        { x: c.standLocal.x, z: c.standLocal.z }, 'gunner', this.crewType, false);
+      m.friendly = this.friendly;
+      m.gunCannon = c;                    // the cannon this gunner mans
+      m.gunHomeXZ = { x: c.standLocal.x, z: c.standLocal.z };
+      // Lower-deck gunners stand DOWN on the 'tween deck, not the weather deck.
+      m.standY = (c.deck === 'lower' && this.ship.lowerDeckLocalY)
+        ? this.ship.lowerDeckLocalY() : null;
+      m._worldFromLocal(); // re-seat at the corrected height
+      this.members.push(m);
+    }
+  }
+
+  // A friendly watch sized to the hull: a captain-less working crew that mans the
+  // guns and mills about. Smaller than a full defence complement.
+  _friendlyComplement() {
+    const crew = this.ship.spec.crew || 4;
+    const count = Math.max(2, Math.min(8, Math.round(crew * 0.5)));
+    const ranged = Math.round(count * 0.3);
+    return { count, ranged, melee: count - ranged };
   }
 
   // True if no defender is left standing.

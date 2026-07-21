@@ -36,9 +36,11 @@ export class CrewMember {
     this._worldFromLocal();
   }
 
-  // Current world foot position from the deck-local spot.
+  // Current world foot position from the deck-local spot. `standY` (set for
+  // lower-deck gunners) overrides the deck height so they stand on the 'tween
+  // deck rather than the weather deck.
   _worldFromLocal() {
-    const deckY = this.ship.deckLocalY();
+    const deckY = (this.standY != null) ? this.standY : this.ship.deckLocalY();
     this.ship.localToWorld(new Vec3(this._localXZ.x, deckY, this._localXZ.z), this.position);
   }
 
@@ -73,17 +75,33 @@ export class CrewMember {
     // Where is the player, in this ship's deck-local frame?
     const pLocal = ship.worldToLocal(player.position, new Vec3());
     // Only engage a player who is actually ON this deck (aboard). Otherwise the
-    // crew just holds station (idle guard).
-    const playerAboard = player.onShip === ship &&
+    // crew just holds station (idle guard). FRIENDLY crew (your own hands) never
+    // treat the player as a target — they just work the deck / man their gun.
+    const playerAboard = !this.friendly && player.onShip === ship &&
       Math.abs(pLocal.x) < ship.spec.beam * 0.5 + 1 &&
       Math.abs(pLocal.z) < ship.spec.length * 0.5 + 1;
 
     let tx = this._localXZ.x, tz = this._localXZ.z;
+    // GUN CREW: while NO boarder is aboard, they MAN their cannon — stand at the
+    // gun's post (drifting back to it if nudged). The instant the player boards,
+    // they DISMOUNT and fight as cutlass-men (handled by falling through to the
+    // melee branch below, since `playerAboard` is true). Once the player leaves,
+    // playerAboard goes false and they walk back to their gun.
+    if (this.kind === 'gunner' && !playerAboard && this.gunHomeXZ) {
+      const hx = this.gunHomeXZ.x - this._localXZ.x;
+      const hz = this.gunHomeXZ.z - this._localXZ.z;
+      const hd = Math.hypot(hx, hz);
+      if (hd > 0.15) { const inv = MOVE_SPEED * dt / hd; tx += hx * inv; tz += hz * inv; }
+      this._faceLocal = 0; // face forward at the gun
+      this._manning = true;
+    }
     if (playerAboard) {
+      this._manning = false;
       const dx = pLocal.x - this._localXZ.x;
       const dz = pLocal.z - this._localXZ.z;
       const distToPlayer = Math.hypot(dx, dz);
-      if (this.kind === 'melee') {
+      // Gunners fight as melee swordsmen when repelling boarders.
+      if (this.kind === 'melee' || this.kind === 'gunner') {
         // Close to cutlass range, then swing. Staggered (just parried) crew can't
         // advance or swing for a beat.
         if (this._stagger > 0) {

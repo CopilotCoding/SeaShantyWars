@@ -168,6 +168,11 @@ export class Camera {
   getForwardDir() { return this._fwd.clone(); }
   getRightDir()   { return this._right.clone(); }
   getLookDir()    { return this._lookDir.clone(); }
+  // The view's SCREEN axes (for a HUD/viewmodel glued to the camera): screen-up
+  // is perpendicular to the actual look direction and the camera right, so a
+  // weapon held in this frame stays fixed on screen as you look around.
+  getScreenUp()   { return new Vec3().crossVectors(this._right, this._lookDir).normalize(); }
+  getEyePos()     { return this.camera.position.clone(); }
 
   getRayFromCenter() {
     return { origin: this.camera.position.clone(), direction: this._lookDir.clone() };

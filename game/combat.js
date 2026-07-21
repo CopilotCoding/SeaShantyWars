@@ -126,6 +126,36 @@ export class Combat {
     }
   }
 
+  // ---- BLOOD: a quick burst of dark-red gobs at a wound, plus an optional
+  // lingering slick on the water. Reuses the puff system (red, fast, gravity-ish
+  // fall via a downward drift). `up` is the local up at the wound for the spray
+  // direction; `amount` scales the number of gobs. ----
+  spawnBlood(worldPos, up = null, amount = 1) {
+    const n = Math.round(4 + amount * 5);
+    const u = up ? up.clone().normalize() : worldPos.clone().normalize();
+    for (let i = 0; i < n; i++) {
+      // Spray outward + a little up, then the drift pulls it down (gravity-ish).
+      const jitter = new Vec3(
+        (Math.random() * 2 - 1), (Math.random() * 0.8 + 0.2), (Math.random() * 2 - 1));
+      const drift = jitter.clone().multiplyScalar(1.4).addScaledVector(u, -2.2);
+      const dark = 0.45 + Math.random() * 0.35;
+      const color = (Math.round(0.55 * 255 * dark) << 16) | (Math.round(0.04 * 255) << 8) | Math.round(0.05 * 255);
+      this._spawnPuff(worldPos.clone().addScaledVector(u, 0.2 + Math.random() * 0.4), null,
+        color, 0.5 + Math.random() * 0.4, {
+          baseScale: 0.18 + Math.random() * 0.2, peakOpacity: 0.92,
+          expand: 0.6, rise: -3.0, drift, // negative rise = falls
+        });
+    }
+  }
+
+  // A spreading BLOOD SLICK on the sea surface where something was killed in the
+  // water — a flat reddish stain that grows then fades. `up` = surface normal.
+  spawnBloodSlick(worldPos, up = null) {
+    const u = up ? up.clone().normalize() : worldPos.clone().normalize();
+    this._spawnPuff(worldPos.clone().addScaledVector(u, 0.05), null, 0x6a0d10,
+      2.2 + Math.random() * 1.5, { baseScale: 0.8, peakOpacity: 0.6, expand: 4.0, rise: 0.0 });
+  }
+
   update(dt) {
     // ---- Cannonballs ----
     for (let i = this.balls.length - 1; i >= 0; i--) {

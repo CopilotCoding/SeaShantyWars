@@ -6,7 +6,10 @@ import { Camera } from '../camera/Camera.js';
 import { identity } from '../math/mat4.js';
 import { lambertShader, basicShader, pointsShader, shadowDepthShader } from './sceneShaders.wgsl.js';
 
-const OBJ_CAP = 2048;          // per-batch object capacity
+const OBJ_CAP = 8192;          // per-batch object capacity (raised: a full sea of
+                               // crew figures + sharks/kraken pushes the LambertMaterial
+                               // batch well past the old 2048 — each is a small storage
+                               // buffer, so the headroom is cheap)
 const MATERIAL_STRIDE = 16;    // vec4 color (rgb + opacity)
 // Max simultaneous lights in the forward lights block. MUST match the
 // `array<Light, N>` size in sceneShaders.wgsl.js. Each light is 32 bytes; the

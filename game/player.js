@@ -215,14 +215,13 @@ export class Player {
       // on the deck.
       const standing = ship.deckPointBelow(this.position);
       if (standing) {
-        const dr = this.position.length() - standing.length();
-        if (dr > -0.4 && dr < 1.2) { // at/near deck height
+        // Height of the feet ABOVE the detected floor (along the ship's up).
+        const above = this.position.clone().sub(standing).dot(ship.up);
+        if (above > -0.5 && above < 1.4) { // within standing range of this floor
           const pv = ship.platformVelocityAt(this.position, dt, new Vec3());
           this.position.addScaledVector(pv, dt);
           landedOn = ship;
-          if (this._velVert <= 0.01) {
-            this.grounded = true;
-          }
+          if (this._velVert <= 0.01) this.grounded = true;
         }
       }
 
@@ -250,18 +249,28 @@ export class Player {
         if (!any) break;
       }
 
-      // --- Seat the feet ON THE DECK, not on top of the bulwark rail ---
-      // The rail is a 2-cell wall around the deck rim; the penetration probes
-      // would stand you ON TOP of it (~1.2u up), so your eye towered over the
-      // crew. If you're over the deck footprint and at/above deck height, pull
-      // the feet DOWN to the deck surface (along the ship's up, so no sideways
-      // shift), clamped to a small step per frame so it's smooth, never up.
+      // --- FIRMLY seat the feet on the detected floor (run AFTER penetration) ---
+      // A HARD snap to the floor surface, not a soft per-frame clamp. This is the
+      // fix for sinking through a multi-deck hull: the deck is a single thin cell
+      // with a hollow hold beneath it, so the old soft over-push drove the feet
+      // BELOW the deck cell, where the collision normal flips SIDEWAYS and shoves
+      // you off the plane into the hold. `deckPointBelow` returns the real floor
+      // under your feet (main deck up top, lower deck in the hold), and we snap
+      // exactly onto it + zero downward velocity so you stay planted. Also seats
+      // you on the deck rather than the bulwark rail top (the old float bug).
       if (standing) {
         const sUp = ship.up;
-        const aboveDeck = this.position.clone().sub(standing).dot(sUp); // >0 = above deck
-        if (aboveDeck > 0.04 && aboveDeck < 1.6 && this._velVert <= 0.01) {
-          const step = Math.min(aboveDeck, Math.max(aboveDeck * Math.min(1, dt * 18), 6 * dt));
-          this.position.addScaledVector(sUp, -step);
+        const aboveDeck = this.position.clone().sub(standing).dot(sUp); // >0 = above floor
+        // Snap to the surface when at rest and near the floor — BIDIRECTIONAL
+        // within a small band: pull DOWN if hovering above, and pull back UP if
+        // you've dipped slightly below (e.g. gravity nudged you a hair through the
+        // thin deck) BEFORE collision can flip sideways and drop you into the
+        // hold. This pinning is what stops the sink-through. Don't fire mid-jump
+        // (positive velocity), and don't teleport across a big gap (a real fall is
+        // resolved by collision first — only snap within ~0.7u of the floor).
+        if (aboveDeck > -0.7 && aboveDeck < 1.4 && this._velVert <= 0.01) {
+          this.position.addScaledVector(sUp, -aboveDeck); // hard snap onto the surface
+          this._velVert = 0;
           this.grounded = true;
           landedOn = ship;
         }

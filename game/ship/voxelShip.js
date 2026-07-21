@@ -1,5 +1,6 @@
 import {
-  Mesh, ShaderMaterial, Geometry, Group, Vec3, Quat, quatFromBasis, mat4,
+  Mesh, ShaderMaterial, BasicMaterial, Geometry, Group, Vec3, Quat,
+  quatFromBasis, mat4, geometryFromData, boxData,
 } from '../engine.js';
 import { SEA_LEVEL } from '../constants.js';
 import { sampleOceanHeight } from '../ocean.js';
@@ -32,6 +33,7 @@ const BLOCK = {
   EMPTY: 0,
   WOOD: 1, WOOD_DARK: 2, WOOD_LIGHT: 3, DECK: 4, RAIL: 5, MAST: 6, TRIM: 7,
   CANNON: 8, SAIL: 9, SAIL2: 10, FLAG: 11, SKULL: 12, ROPE: 13,
+  LOWERDECK: 14, BALLAST: 15,
 };
 // Base palette. Sail/flag colors are overridden per-ship at mesh time (see
 // _rebuildMesh / the dynamic color map), so these are just defaults.
@@ -49,6 +51,8 @@ const BLOCK_RGB = {
   11:[0.12, 0.12, 0.13],  // flag — overridden per ship
   12:[0.92, 0.90, 0.82],  // skull (pale)
   13:[0.78, 0.66, 0.40],  // rope (pale manila hemp — stands out as boarding webbing)
+  14:[0.46, 0.34, 0.20],  // lower-deck planking (a shade off the main deck)
+  15:[0.20, 0.19, 0.18],  // ballast (dark rough stone in the bilge)
 };
 
 function hexToRgb(hex) {
@@ -160,6 +164,99 @@ function buildVoxelLayout(spec) {
       const beamHere = beamAtZ(p.z, halfBx, halfLz);
       if (Math.abs(p.x) <= beamHere - VS * 0.5 && Math.abs(p.z) <= halfLz - VS * 0.5) {
         grid.set(i, j, k, BLOCK.DECK);
+      }
+    }
+  }
+
+  // ---- LOWER DECK: a walkable 'tween-deck floor down in the hull, set JUST above
+  // the waterline (so it stays above the outer ocean surface — no water renders
+  // inside the dry hold). The lower-deck guns sit on it. A square HATCH lets you
+  // drop below; ballast fills the bilge under it.
+  //
+  // ONLY big enough hulls get a walkable hold: a lower deck needs real STANDING
+  // HEADROOM between the 'tween-deck floor and the main deck above. Small ships
+  // (cutter/sloop) have too little freeboard — their hold would be a crawlspace —
+  // so they get NO lower deck (solid below) and no hatch.
+  const lowerDeckJ = jWater + 1;          // floor height of the 'tween deck
+  const headroomCells = deckJ - lowerDeckJ; // cells between the two decks
+  // Need real standing headroom (~3u) below — otherwise it's a crawlspace. This
+  // excludes the small hulls (cutter, sloop) so they're solid below with no hatch;
+  // only the bigger ships (schooner and up) get a walkable hold.
+  const HAS_LOWER_DECK = headroomCells >= 5;
+  const hatchHalf = Math.max(2, Math.round(1.3 / VS)); // hatch half-size (cells)
+  // Helm is aft at ~-L*0.32 (see helmLocal). Place the hatch at a deck Z that's
+  // clear of every mast AND clear of the helm, biased toward amidships, so the
+  // hole never lands on the wheel or under a mast.
+  const helmZ = -L * 0.32;
+  let hatchZ = -L * 0.06;
+  if (HAS_LOWER_DECK) {
+    const cands = [];
+    for (let f = -0.22; f <= 0.26; f += 0.04) cands.push(f * L);
+    let bestZ = hatchZ, bestClear = -Infinity;
+    for (const cz of cands) {
+      let nearest = Infinity;
+      for (const m of masts) nearest = Math.min(nearest, Math.abs(cz - m.z));
+      const helmClear = Math.abs(cz - helmZ);
+      // Must clear masts; must clear the helm; lightly prefer amidships.
+      const score = Math.min(nearest, helmClear * 0.9) - Math.abs(cz) * 0.10;
+      if (score > bestClear) { bestClear = score; bestZ = cz; }
+    }
+    hatchZ = bestZ;
+  }
+  if (HAS_LOWER_DECK) {
+    const j = lowerDeckJ;
+    const y = (j - jWater) * VS;
+    const f01 = Math.min(1, Math.max(0, (y + D) / (D + deckY)));
+    const beamCurve = Math.pow(Math.min(1, f01 / 0.55), 0.8);
+    const halfBx = (0.18 + 0.82 * beamCurve) * halfB;
+    const halfLz = (0.62 + 0.38 * beamCurve) * halfL;
+    for (let i = 0; i < nx; i++)
+    for (let k = 0; k < nz; k++) {
+      const p = g2l(i, j, k);
+      if (Math.abs(p.z) > halfLz) continue;
+      const beamHere = beamAtZ(p.z, halfBx, halfLz);
+      if (Math.abs(p.x) <= beamHere - VS * 0.5 && Math.abs(p.z) <= halfLz - VS * 0.5) {
+        grid.set(i, j, k, BLOCK.LOWERDECK);
+      }
+    }
+  }
+  // Punch the hatch through the MAIN deck so you can climb down from topside into
+  // the hold. (The lower deck stays solid — it's the floor you land on.) Only the
+  // deck cap itself is opened (not the bulwark height) so the hole reads as a
+  // single neat hatchway, not scattered gaps. Skip the mast column.
+  if (HAS_LOWER_DECK) {
+    for (let di = -hatchHalf; di <= hatchHalf; di++)
+    for (let dk = -hatchHalf; dk <= hatchHalf; dk++) {
+      const [hi, , hk] = l2g(di * VS, 0, hatchZ + dk * VS);
+      // Open the run from the lower deck up THROUGH the main deck, so it's one
+      // continuous shaft. (Stop at deckJ — don't carve rail/cabin above it.)
+      for (let jj = lowerDeckJ + 1; jj <= deckJ; jj++) {
+        if (grid.get(hi, jj, hk) !== BLOCK.MAST) grid.set(hi, jj, hk, BLOCK.EMPTY);
+      }
+    }
+  }
+
+  // ---- Ballast: heavy stone laid in the BILGE (the curved keel area below the
+  // lower deck). Gives the ship her righting moment + mass; visible as dark blocks
+  // in the bottom of the hold. Fills the inner footprint between keel and lower
+  // deck, leaving the outer hull shell intact.
+  for (let j = keelJ + 1; j < lowerDeckJ; j++) {
+    const y = (j - jWater) * VS;
+    const f01 = Math.min(1, Math.max(0, (y + D) / (D + deckY)));
+    const beamCurve = Math.pow(Math.min(1, f01 / 0.55), 0.8);
+    const halfBx = (0.18 + 0.82 * beamCurve) * halfB;
+    const halfLz = (0.62 + 0.38 * beamCurve) * halfL;
+    // Only the lower ~60% of the bilge carries ballast — a low, dense layer.
+    if ((j - keelJ) > Math.max(1, Math.round((lowerDeckJ - keelJ) * 0.6))) continue;
+    for (let i = 0; i < nx; i++)
+    for (let k = 0; k < nz; k++) {
+      const p = g2l(i, j, k);
+      if (Math.abs(p.z) > halfLz) continue;
+      const beamHere = beamAtZ(p.z, halfBx, halfLz);
+      // Inner fill only (don't double the hull shell): a cell that's well inside.
+      if (Math.abs(p.x) <= beamHere - VS * 1.2 && Math.abs(p.z) <= halfLz - VS * 1.2
+          && grid.get(i, j, k) === BLOCK.EMPTY) {
+        grid.set(i, j, k, BLOCK.BALLAST);
       }
     }
   }
@@ -300,9 +397,21 @@ function buildVoxelLayout(spec) {
   const lowerGunJ = jWater + 1; // just above the waterline
   for (const side of [1, -1]) for (const z of lowerCannonZs) placeGun(lowerGunJ, z, side);
 
+  // ---- Hatch ladder: a short run of rope rungs from the main deck down to the
+  // lower deck, in the aft edge of the hatch, so you can climb below and back up.
+  if (HAS_LOWER_DECK) {
+    const [li, , lk] = l2g(0, 0, hatchZ - hatchHalf * VS);
+    for (let j = lowerDeckJ; j <= deckJ; j++) {
+      if (grid.get(li, j, lk) === BLOCK.EMPTY) grid.set(li, j, lk, BLOCK.ROPE);
+    }
+  }
+
   return { grid, g2l, l2g, jWater, deckJ, railTopJ, iCenter, kCenter,
     deckYLocal: (deckJ - jWater) * VS, cannonZs, lowerCannonZs,
-    lowerGunYLocal: (lowerGunJ - jWater) * VS, halfB, mastInfo };
+    lowerGunYLocal: (lowerGunJ - jWater) * VS, halfB, mastInfo,
+    lowerDeckJ, lowerDeckYLocal: (lowerDeckJ - jWater) * VS, hasLowerDeck: HAS_LOWER_DECK,
+    hatchLocal: HAS_LOWER_DECK ? { x: 0, z: hatchZ } : null,
+    hatchHalfW: hatchHalf * VS, keelJ };
 }
 
 // ---- Face-culled mesher: emit a quad only where a solid voxel faces empty ----
@@ -447,6 +556,9 @@ export class VoxelShip {
     this.masts = (layout.mastInfo || []).map(m => ({ ...m, standing: true }));
     this._debris = []; // falling mast debris pieces
     this.deckYLocal = layout.deckYLocal;
+    this.lowerDeckYLocal = layout.lowerDeckYLocal;
+    this.hatchLocal = layout.hatchLocal || null;     // {x,z} of the deck hatch
+    this.hatchHalfW = layout.hatchHalfW || 0.6;      // half-width of the hatch (world units)
     this._layout = layout;
 
     // Per-ship color map: clone the base palette and override sail/flag with the
@@ -493,6 +605,18 @@ export class VoxelShip {
     this.sunk = false; this._reload = 0;
     this._sinking = false; this._sinkT = 0; this._removed = false;
     this.flash = 0; // hit-flash amount (0..1), decays in update()
+
+    // ---- Water ingress / flooding ----
+    // Below-waterline hull breaches let the sea in. `_breaches` counts open holes
+    // below the waterline; `floodLevel` (0..1) is how full the hold is. Flooding
+    // makes her ride LOWER, LIST toward the breached side, and (once bad) hastens
+    // the founder. `_floodBias` is the athwartships centre of the breaches (-1
+    // port .. +1 starboard) so she heels toward the holes.
+    this._breaches = 0;
+    this.floodLevel = 0;
+    this._floodBias = 0;
+    this._floodBiasAccum = 0;
+    this.floodWater = null; // interior water-plane mesh (built lazily on first flood)
 
     // Previous transform for platform velocity (deck-riding).
     this._prevPos = new Vec3();
@@ -600,6 +724,15 @@ export class VoxelShip {
     return out.set(d.dot(this.right), d.dot(this.up), d.dot(this.forward));
   }
   deckLocalY() { return this.deckYLocal + VS * 0.5; }
+  // The walkable lower ('tween) deck surface, local Y. Used to stand crew/player
+  // below decks and to gauge flood level inside the hull.
+  lowerDeckLocalY() { return (this.lowerDeckYLocal != null ? this.lowerDeckYLocal : 0) + VS * 0.5; }
+  // Is a world point down in the hold (below the main deck, above the lower deck)?
+  inHold(worldPos) {
+    const l = this.worldToLocal(worldPos, new Vec3());
+    return l.y < this.deckLocalY() - 0.3 && l.y > this.lowerDeckLocalY() - 0.6
+      && Math.abs(l.x) < this.spec.beam * 0.5 && Math.abs(l.z) < this.spec.length * 0.5;
+  }
 
   // ---- Controls / helm / boarding (same API as box Ship) ----
   setControls({ rudder = 0, sailDelta = 0 } = {}) {
@@ -623,10 +756,42 @@ export class VoxelShip {
   }
   deckPointBelow(worldPos) {
     const l = this.worldToLocal(worldPos, new Vec3());
-    const inset = 0.45;
+    // Inset enough to stay INBOARD of the bulwark rail, so the floor scan reads
+    // the open deck (not the raised rail base at the very edge).
+    const inset = 0.9;
     if (Math.abs(l.x) > this.spec.beam * 0.5 - inset) return null;
     if (Math.abs(l.z) > this.spec.length * 0.5 - inset) return null;
-    return this.localToWorld(new Vec3(l.x, this.deckLocalY(), l.z), new Vec3());
+    // Find the ACTUAL solid floor directly under the feet by scanning the grid
+    // column downward from just above the feet. On a single-deck ship that's the
+    // main deck; on a multi-deck ship it's the MAIN deck when you're up top and
+    // the LOWER deck once you've dropped into the hold — so the seat-clamp pulls
+    // you to whichever floor you're really on, instead of always the main deck
+    // (which let you sink through into the hold on multi-deck hulls).
+    const [ci, , ck] = this._l2g(l.x, l.y, l.z);
+    // Scan from just above the feet DOWN, for the first solid STANDABLE floor.
+    // Excludes cloth/rope AND the bulwark RAIL (so standing near the deck edge
+    // seats you on the DECK, not on top of the 2-cell rail). The floor must be
+    // within a STEP below the feet (STEP_DOWN): if the nearest floor below is far
+    // down — e.g. you're over the open hatch with only the lower deck 3m beneath —
+    // we return null so you FALL (through the hatch) rather than getting yanked
+    // down onto a deck you're not actually standing on. This is the fix for
+    // "sinking into the hold" at the hatch/centre column.
+    const STEP_DOWN = 0.7; // feet may be at most this far above a floor to "stand" on it
+    const startJ = this._l2g(l.x, l.y + 0.3, l.z)[1];
+    for (let j = startJ; j >= this._layout.keelJ; j--) {
+      const v = this.grid.get(ci, j, ck);
+      if (v === 0 || v === BLOCK.SAIL || v === BLOCK.SAIL2 || v === BLOCK.FLAG
+          || v === BLOCK.SKULL || v === BLOCK.ROPE || v === BLOCK.RAIL) continue;
+      const floorY = (j - this._layout.jWater) * VS + VS * 0.5; // top face, local Y
+      // Below the feet (within tolerance) AND not a big drop away.
+      if (floorY <= l.y + 0.5 && floorY >= l.y - STEP_DOWN) {
+        return this.localToWorld(new Vec3(l.x, floorY, l.z), new Vec3());
+      }
+      // A solid cell well BELOW the step (e.g. lower deck seen from up on the main
+      // deck over the hatch) — stop here and report "no floor": you're in the air.
+      if (floorY < l.y - STEP_DOWN) return null;
+    }
+    return null; // nothing solid below (over the open hatch / off the hull)
   }
   platformVelocityAt(pt, dt, out = new Vec3()) {
     if (!this._hasPrev || dt <= 0) return out.set(0, 0, 0);
@@ -726,7 +891,7 @@ export class VoxelShip {
   // [] if reloading/sunk.
   fireCannon(cannon) {
     if (this.sunk || !cannon || cannon.reload > 0) return [];
-    cannon.reload = 3.0; // per-cannon reload
+    cannon.reload = 7.5; // long muzzle-loader reload (sponge, powder, ram, run out)
     return [this._cannonShot(cannon)];
   }
 
@@ -738,7 +903,7 @@ export class VoxelShip {
     for (const c of this.cannons) {
       if (c.side !== side || c.reload > 0) continue;
       shots.push(this._cannonShot(c));
-      c.reload = 3.0;
+      c.reload = 8.0; // a whole broadside takes a long time to sponge & reload
     }
     return shots;
   }
@@ -778,8 +943,12 @@ export class VoxelShip {
     const integ = this.hullIntegrity();
     this.hp = Math.max(0, Math.round(this.maxHp * integ));
 
-    // SINK: hull integrity has collapsed — she founders.
-    if (integ <= INTEGRITY_SINK) { this.sunk = true; return 'sunk'; }
+    // SINK: hull integrity has collapsed — she founders. FLOODING brings the sink
+    // threshold UP (she goes down at a less-severe hull loss the more water she's
+    // taken on), so a holed, flooded hull founders sooner than a dry one — but
+    // raw hull integrity is still the underlying decider.
+    const sinkThresh = INTEGRITY_SINK + this.floodLevel * 0.06;
+    if (integ <= sinkThresh) { this.sunk = true; return 'sunk'; }
     // SURRENDER: badly holed but still afloat — crewed enemies strike their
     // colours (stay boardable for loot). The player's ship never surrenders.
     if (!this.surrendered && this.faction === 'enemy' && integ <= INTEGRITY_SURRENDER) {
@@ -799,6 +968,9 @@ export class VoxelShip {
     this._l2g = layout.l2g;
     this._layout = layout;
     this.deckYLocal = layout.deckYLocal;
+    this.lowerDeckYLocal = layout.lowerDeckYLocal;
+    this.hatchLocal = layout.hatchLocal || null;
+    this.hatchHalfW = layout.hatchHalfW || 0.6;
     this.masts = (layout.mastInfo || []).map(m => ({ ...m, standing: true }));
     this.cannons = this._buildCannons();
     this._hullVoxels0 = this._countHullVoxels();
@@ -807,6 +979,9 @@ export class VoxelShip {
     this.hp = this.maxHp;
     this.disabled = false; this.surrendered = false; this.sunk = false;
     this._sinking = false; this._sinkT = 0; this._removed = false; this.flash = 0;
+    // Pump her dry: clear all flooding + breach state and hide the interior water.
+    this._breaches = 0; this.floodLevel = 0; this._floodBias = 0; this._floodBiasAccum = 0;
+    if (this.floodWater) this.floodWater.visible = false;
     // Clear any floating toppled-mast debris from before the repair.
     if (this._debris) { for (const d of this._debris) if (d.mesh) this.scene.remove(d.mesh); this._debris.length = 0; }
     // Restore her colours (undo the white surrender flag) and re-mesh the fresh
@@ -853,7 +1028,8 @@ export class VoxelShip {
     for (let i = 0; i < data.length; i++) {
       const v = data[i];
       if (v === BLOCK.WOOD || v === BLOCK.WOOD_DARK || v === BLOCK.WOOD_LIGHT
-        || v === BLOCK.DECK || v === BLOCK.RAIL || v === BLOCK.TRIM) n++;
+        || v === BLOCK.DECK || v === BLOCK.RAIL || v === BLOCK.TRIM
+        || v === BLOCK.LOWERDECK) n++;
     }
     return n;
   }
@@ -869,7 +1045,8 @@ export class VoxelShip {
     const l = this.worldToLocal(worldPos, new Vec3());
     const [ci, cj, ck] = this._l2g(l.x, l.y, l.z);
     const r = Math.ceil(radiusCells);
-    let removed = 0, hullRemoved = 0;
+    const jWater = this._layout.jWater;
+    let removed = 0, hullRemoved = 0, breachBelowWL = 0, breachX = 0;
     for (let dj = -r; dj <= r; dj++)
     for (let dk = -r; dk <= r; dk++)
     for (let di = -r; di <= r; di++) {
@@ -877,12 +1054,22 @@ export class VoxelShip {
       const i = ci + di, j = cj + dj, k = ck + dk;
       const v = this.grid.get(i, j, k);
       if (v !== 0) {
-        if (v === BLOCK.WOOD || v === BLOCK.WOOD_DARK || v === BLOCK.WOOD_LIGHT
-          || v === BLOCK.DECK || v === BLOCK.RAIL || v === BLOCK.TRIM) hullRemoved++;
+        const isHull = (v === BLOCK.WOOD || v === BLOCK.WOOD_DARK || v === BLOCK.WOOD_LIGHT
+          || v === BLOCK.DECK || v === BLOCK.RAIL || v === BLOCK.TRIM || v === BLOCK.LOWERDECK);
+        if (isHull) hullRemoved++;
+        // A hull plank shot away AT OR BELOW the waterline opens the hull to the
+        // sea — that's a flooding breach. Record which side (x) it's on so she
+        // heels toward the damage.
+        if (isHull && j <= jWater) { breachBelowWL++; const c = this._g2l(i, j, k); breachX += c.x; }
         this.grid.set(i, j, k, 0); removed++;
       }
     }
     if (hullRemoved) this._hullVoxels = Math.max(0, this._hullVoxels - hullRemoved);
+    if (breachBelowWL) {
+      this._breaches += breachBelowWL;
+      // Accumulate the athwartships position of breaches for the list direction.
+      this._floodBiasAccum += breachX;
+    }
     if (removed) { this._rebuildMesh(); this._checkMasts(); }
     return removed;
   }
@@ -1048,6 +1235,66 @@ export class VoxelShip {
   beginSinking() { if (!this._sinking) { this._sinking = true; this._sinkT = 0; } }
   flashHit() { this.flash = 1; }
 
+  // ---- Flooding: the sea pours in through below-waterline breaches. floodLevel
+  // climbs while breaches are open (faster with more holes); with no breaches she
+  // slowly drains/pumps out. The flood biases her list toward the holed side and
+  // is rendered as a rising interior water plane. Returns nothing.
+  _updateFlooding(dt) {
+    if (this.sunk) { this.floodLevel = Math.min(1, this.floodLevel + dt * 0.25); }
+    else if (this._breaches > 0) {
+      // Inflow scales with the number of open holes (sqrt so it saturates) and
+      // rises a touch faster the deeper she's settled. Kept SLOW so flooding is a
+      // gradual list-and-settle over a couple of minutes, not a sudden plunge —
+      // it should foreshadow a sinking, not cause an instant one.
+      const inflow = Math.min(0.045, 0.0030 * Math.sqrt(this._breaches) * (1 + this.floodLevel * 0.5));
+      this.floodLevel = Math.min(1, this.floodLevel + inflow * dt);
+    } else {
+      // No open breaches — bilge pumps slowly win, she dries out.
+      this.floodLevel = Math.max(0, this.floodLevel - dt * 0.02);
+    }
+    // A hull that floods right up founders even if her timbers technically held —
+    // she's simply too full of water to stay up. Only once she's truly awash.
+    if (!this.sunk && this.floodLevel >= 0.999 && this._breaches > 0) {
+      this.sunk = true;
+      this.beginSinking();
+      if (this.onFounder) this.onFounder(this);
+    }
+    // List direction: ease toward the average breach side (normalized by beam).
+    if (this._breaches > 0) {
+      const target = Math.max(-1, Math.min(1, (this._floodBiasAccum / this._breaches) / (this.spec.beam * 0.5)));
+      this._floodBias += (target - this._floodBias) * Math.min(1, dt * 0.5);
+    }
+    this._updateFloodWater();
+  }
+
+  // Lazily build + position the interior flood-water: a translucent plane that
+  // rises inside the hold as she takes on water. Kept simple (one flat box that
+  // rides the ship transform); only shown when there's meaningful flooding.
+  _updateFloodWater() {
+    if (this.floodLevel < 0.02) { if (this.floodWater) this.floodWater.visible = false; return; }
+    if (!this.floodWater) {
+      // Build once: a thin translucent slab spanning most of the hold footprint.
+      const w = this.spec.beam * 0.78, len = this.spec.length * 0.82;
+      const data = boxData([w, 0.12, len]);
+      this.floodWater = new Mesh(
+        geometryFromData(this.scene.device, data),
+        new BasicMaterial({ color: 0x1d4a63, transparent: true, opacity: 0.66, depthWrite: false }),
+      );
+      this.floodWater.frustumCulled = false;
+      this.scene.add(this.floodWater);
+    }
+    this.floodWater.visible = !this._removed;
+    // Water surface height: rises from the bilge (lower deck) up toward the main
+    // deck as floodLevel -> 1.
+    const lo = this.lowerDeckLocalY() - 0.3;
+    const hi = this.deckLocalY() + 0.2;
+    const y = lo + (hi - lo) * this.floodLevel;
+    // List the water with the ship's flood bias (it pools to the low side).
+    const xBias = this._floodBias * this.spec.beam * 0.18;
+    this.localToWorld(new Vec3(xBias, y, 0), this.floodWater.position);
+    this.floodWater.quaternion.copy(this.quaternion);
+  }
+
   // Update falling mast debris (gravity, tip-over spin, splash-fade). The mesh is
   // positioned via its own model matrix (d._model) fed through its material.
   _updateDebris(dt) {
@@ -1077,6 +1324,7 @@ export class VoxelShip {
     this._tickCannons(dt);
     if (this.flash > 0) this.flash = Math.max(0, this.flash - dt * 4);
     if (this._debris.length) this._updateDebris(dt);
+    this._updateFlooding(dt);
 
     // Snapshot transform before moving (platform velocity).
     this._prevPos.copy(this.position);
@@ -1101,10 +1349,17 @@ export class VoxelShip {
     }
 
     const maxSpeed = 14 * this.spec.speed;
+    // WIND: a ship only makes way as well as the wind allows. Running downwind
+    // she flies; close-hauled or into the wind she crawls. `windFactor` (0..1)
+    // is read from the global Wind (set as this.wind by main/fleet). With no
+    // wind object she sails at full power (back-compat).
+    let windFactor = 1;
+    if (this.wind) windFactor = this.wind.sailFactor(this.position, this.heading);
+    this._windFactor = windFactor;
     // Normal sailing eases speed toward the sail setting. While REVERSING (set by
     // the AI to back off a grounding), keep the commanded negative speed.
     if (!this.reverse && !this.disabled) {
-      this.speed += (this.sailRaised * maxSpeed - this.speed) * Math.min(1, dt * 0.6);
+      this.speed += (this.sailRaised * maxSpeed * windFactor - this.speed) * Math.min(1, dt * 0.6);
     }
 
     if (this.speed !== 0) {
@@ -1153,6 +1408,9 @@ export class VoxelShip {
     // squatting into it — while the lower hull still meets the water.
     const draft = this.spec.depth * -0.18;
     let ridR = rCenter - draft;
+    // FLOODING settles her DEEPER: water in the hold adds draft, pulling the
+    // waterline up the hull (she rides low and sluggish before she founders).
+    if (this.floodLevel > 0) ridR -= this.floodLevel * (this.spec.depth * 0.7 + 1.2);
     let sinkRoll = 0;
     if (this._sinking) {
       this._sinkT += dt; this.speed = 0; this.sailRaised = 0;
@@ -1163,7 +1421,10 @@ export class VoxelShip {
     }
 
     const pitch = Math.atan2(rBow - rStern, this.spec.length);
-    const roll = Math.atan2(rStar - rPort, this.spec.beam) + sinkRoll;
+    // LIST: flooding pools to the holed side and heels her over (more flood =
+    // sharper list, up to ~0.5 rad as she's about to roll under).
+    const listRoll = this._floodBias * this.floodLevel * 0.5;
+    const roll = Math.atan2(rStar - rPort, this.spec.beam) + sinkRoll + listRoll;
     this._smoothPitch += (pitch - this._smoothPitch) * Math.min(1, dt * 4);
     this._smoothRoll += (roll - this._smoothRoll) * Math.min(1, dt * 4);
 

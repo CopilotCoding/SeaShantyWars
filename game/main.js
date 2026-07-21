@@ -11,9 +11,12 @@ import { SHIP_SPECS } from './ship/hull.js';
 import { Combat } from './combat.js';
 import { Fleet } from './fleet.js';
 import { Cove } from './cove.js';
+import { Wind } from './wind.js';
+import { SeaLife } from './creatures.js';
 import { buildCrewMesh } from './crew/crewVoxel.js';
+import { CrewParty } from './crew/crewParty.js';
 import { playerAttacked, factionOf, factionStanding, reputation } from './crews.js';
-import { Vec3, quatFromBasis } from './engine.js';
+import { Vec3, Quat, quatFromBasis, Group, Mesh, BasicMaterial, geometryFromData, boxData } from './engine.js';
 
 // Marching-cubes lookup tables (edgeTable/triTable) load as globals via a
 // classic <script>, the same way PlanetVoxel does. Workers load their own copy
@@ -75,6 +78,36 @@ async function startGame(seed) {
   scene.add(playerBody);
   let _playerSwing = 0; // cutlass swing anim phase (1 -> 0) for the body
 
+  // ---- FIRST-PERSON WEAPON VIEW-MODEL ----
+  // A cutlass + pistol hand held in front of the camera in first person, so on
+  // foot you SEE your weapon: the cutlass sweeps across on a melee swing, the
+  // pistol kicks up on a shot. Positioned each frame from the camera's basis.
+  function buildViewWeapon() {
+    const g = new Group(); g.frustumCulled = false;
+    // Forearm + gloved hand (held bottom-right of the view).
+    g.add(_vbox([0.16, 0.16, 0.5], 0x6e2f2f, 0, 0, 0.18));
+    g.add(_vbox([0.18, 0.18, 0.18], 0xc69a73, 0, 0, 0.46)); // hand
+    // Cutlass: guard + a long bright blade angled across the view.
+    const cut = new Group();
+    cut.add(_vbox([0.2, 0.2, 0.08], 0xb8902f, 0, 0, 0.5)); // guard
+    cut.add(_vbox([0.06, 0.06, 1.1], 0xd9dde2, 0, 0.04, 1.05)); // blade
+    g.add(cut); g._cutlass = cut;
+    // Pistol: a small barrel + grip, shown when the pistol's drawn (reloading).
+    const pist = new Group();
+    pist.add(_vbox([0.1, 0.1, 0.5], 0x2b2b30, 0, 0.02, 0.5)); // barrel
+    pist.add(_vbox([0.1, 0.26, 0.14], 0x4a3320, 0, -0.16, 0.34)); // grip
+    g.add(pist); g._pistol = pist;
+    g.visible = false;
+    scene.add(g);
+    return g;
+  }
+  function _vbox(size, color, x, y, z) {
+    const m = new Mesh(geometryFromData(scene.device, boxData(size)), new BasicMaterial({ color }));
+    m.position.set(x, y, z); return m;
+  }
+  const viewWeapon = buildViewWeapon();
+  let _pistolRecoil = 0; // 1 -> 0 kick after firing
+
   // Spawn the ship in OPEN water (deep sea with deep water all around it, so it's
   // not a landlocked lagoon), then spawn the player on its deck. Starting at sea
   // on your own boat guarantees an escapable, on-theme spawn.
@@ -124,6 +157,7 @@ async function startGame(seed) {
       if (audio.playSplash) audio.playSplash(worldPos);
       if (hitShip === ship) flashToast(`Your ship is going down!`);
       else flashToast(`${hitShip.name} sinks beneath the waves!`);
+      spawnCrewIntoSea(hitShip); // her crew spill into the water — chum for sharks
     } else if (result === 'surrender') {
       flashToast(`${hitShip.name} strikes her colours!`);
     }
@@ -132,13 +166,56 @@ async function startGame(seed) {
   // A LIVING SEA: a fleet of varied enemy ships of different FACTIONS that sail,
   // fight EACH OTHER (navy hunts pirates, civilians flee, pirates raid all), and
   // respawn — plus you, a pirate everyone lawful wants dead.
+  // Global WIND — drives sailing speed (run downwind = fast; into the wind = slow)
+  // and flag/sail flutter. Shared by every ship via `ship.wind`.
+  const wind = new Wind();
+  ship.wind = wind;
+
   const fleet = new Fleet(scene, ocean, planet, ship, combat,
     { isOpenSea, findOpenWater }, { maxShips: 16 });
+  fleet.wind = wind; // fleet stamps it onto every ship it spawns
   // `enemy` is the nearest enemy each frame (HUD/boarding target).
   let enemy = fleet.nearest() || fleet.ships[0];
 
+  // ---- FRIENDLY CREW on your own ships ----
+  // Your hands work the deck of whatever player-faction ship is nearby: they man
+  // the guns and mill about, and never raise a hand to you. Parties are made on
+  // demand for ships in view and disposed when a ship sinks/leaves.
+  const playerCrews = new Map(); // ship -> friendly CrewParty
+  function ensurePlayerCrew(s) {
+    if (!s || s.sunk || s._sinking || s._removed) return;
+    if (playerCrews.has(s)) return;
+    // Captured prizes have their OWN (enemy) defence party until cleared; only
+    // give a friendly crew to ships that are fully yours and crewable.
+    playerCrews.set(s, new CrewParty(scene, s, { friendly: true, crewType: 'pirate' }));
+  }
+  function updatePlayerCrews(dt) {
+    // Build the set of player ships that should currently have friendly crew.
+    // To keep the per-frame draw count bounded, only crew the ship you're
+    // actually ON / sailing (active + the deck you're standing on) — NOT every
+    // owned/towed prize at once (that ballooned the GPU uniform pool and overran
+    // it). Prizes get their crew when you board them.
+    const want = new Set();
+    for (const s of [ship, activeShip, player.onShip]) {
+      if (s && s.faction === 'player' && shipAfloat(s) && !storedShips.includes(s)) want.add(s);
+    }
+    for (const s of want) ensurePlayerCrew(s);
+    // Update + cull.
+    for (const [s, party] of [...playerCrews]) {
+      if (!want.has(s) || !shipAfloat(s)) {
+        party.dispose(); playerCrews.delete(s); continue;
+      }
+      party.update(dt, player, { dealDamage: () => {}, combat, audio });
+    }
+  }
+
   // Your home PIRATE COVE — placed in a sheltered spot near your start. Sail home
   // to repair / store / sell / buy ships. A sky beacon marks it from afar.
+  // SHARKS + the rare KRAKEN. Sharks patrol the sea and feed on anyone in the
+  // water (the swimming player + the floating bodies of a foundered crew); the
+  // kraken surfaces to lash ships. SeaLife owns spawning + feeding.
+  const seaLife = new SeaLife(scene, ocean, planet, { combat, maxSharks: 6 });
+
   const cove = new Cove(scene, planet, ocean, shipDir);
   // The cove is a SANCTUARY — no enemies spawn within this radius of it.
   fleet.setSafeZone(cove.position, 130);
@@ -204,6 +281,7 @@ async function startGame(seed) {
   const PLAYER_MAX_HP = 100;
   let playerHp = PLAYER_MAX_HP;
   let _hitPulse = 0;     // short red spike on taking a hit (decays)
+  let _bloodFlash = 0;   // blood-splatter screen overlay strength (decays)
   let _dead = false, _deathT = 0, _drowned = false;
   let _attackCd = 0, _reloadCd = 0; // cutlass swing / pistol reload cooldowns
   let _swallowClickT = 0; // brief window after closing a menu where clicks are eaten
@@ -214,12 +292,14 @@ async function startGame(seed) {
   const SWIM_SECONDS = 120;    // 2 minutes of swimming before drowning
   let breath = SWIM_SECONDS;
   const _vignetteEl = document.getElementById('health-vignette');
+  const _bloodEl = document.getElementById('blood-overlay');
   const _breathEl = document.getElementById('breath-vignette');
   const _breathWarnEl = document.getElementById('breath-warn');
   const _healthValEl = document.getElementById('health-val');
   const _coveArrowEl = document.getElementById('cove-arrow');
   const _coveDistEl = document.getElementById('cove-dist');
   const _repEl = document.getElementById('rep-line');
+  const _windEl = document.getElementById('wind-line');
   // Apply damage to the player (called by enemy crew / cannonballs). Handles
   // death + the hit pulse + sound.
   function damagePlayer(n) {
@@ -228,10 +308,40 @@ async function startGame(seed) {
     _hitPulse = Math.min(1, _hitPulse + n / 25);
     if (audio.playHurt) audio.playHurt();
     camera.addShake(0.25);
+    // A spatter of YOUR blood in front of the camera (first-person feedback) plus
+    // a fresh red sting layered on the vignette (see _bloodFlash below).
+    const look = camera.getForwardDir();
+    combat.spawnBlood(camera.camera.position.clone().addScaledVector(look, 1.2), player.up, Math.min(2.5, n / 18));
+    _bloodFlash = Math.min(1, _bloodFlash + n / 30);
     if (playerHp <= 0) { _dead = true; _deathT = 0; }
   }
   // True if a ship is still a usable vessel (afloat, not sunk/sinking/removed).
   function shipAfloat(s) { return s && !s.sunk && !s._sinking && !s._removed; }
+
+  // A foundering ship spills her crew into the sea: float a body for each living
+  // hand around the wreck — chum the sharks will home in on (with blood). Counts
+  // both the enemy defence party and any friendly crew aboard, then they're gone.
+  function spawnCrewIntoSea(s) {
+    if (!s || s._spilledCrew) return;
+    s._spilledCrew = true;
+    let n = 0;
+    const party = fleet.partyOf ? fleet.partyOf(s) : null;
+    if (party) n += party.aliveCount ? party.aliveCount() : 0;
+    const pc = playerCrews.get(s);
+    if (pc && pc.members) for (const m of pc.members) if (!m.dead) n++;
+    n = Math.min(10, n || Math.round((s.spec.crew || 4) * 0.6)); // at least a few
+    const up = s.position.clone().normalize();
+    const t1 = new Vec3(0,1,0).cross(up); if (t1.lengthSq()<0.01) t1.set(1,0,0); t1.normalize();
+    const t2 = new Vec3().crossVectors(up, t1).normalize();
+    for (let i = 0; i < n; i++) {
+      const rad = 1 + Math.random() * (s.spec.length * 0.5);
+      const ang = Math.random() * Math.PI * 2;
+      const d = up.clone()
+        .addScaledVector(t1, Math.cos(ang) * rad / SEA_LEVEL)
+        .addScaledVector(t2, Math.sin(ang) * rad / SEA_LEVEL).normalize();
+      seaLife.addCorpse(d.multiplyScalar(SEA_LEVEL));
+    }
+  }
 
   // The vessel the player should respawn onto: the ship you were ACTIVELY
   // sailing if it's afloat (the one that matters to you right now), else your
@@ -414,6 +524,7 @@ async function startGame(seed) {
     if (s.chestMesh) s.chestMesh.visible = false;
     if (s.wheelMesh) s.wheelMesh.visible = false;
     if (s.factionFlag) s.factionFlag.visible = false;
+    if (s.floodWater) s.floodWater.visible = false;
     if (s._towed) { s._towed = false; s._towSettle = 0; const ti = _towed.indexOf(s); if (ti >= 0) _towed.splice(ti, 1); }
     combat.targets = combat.targets.filter(t => t !== s);
     if (fleet.owned) { const oi = fleet.owned.indexOf(s); if (oi >= 0) fleet.owned.splice(oi, 1); }
@@ -485,6 +596,7 @@ async function startGame(seed) {
             if (s.chestMesh) scene.remove(s.chestMesh);
             if (s.wheelMesh) scene.remove(s.wheelMesh);
             if (s.factionFlag) scene.remove(s.factionFlag);
+            if (s.floodWater) scene.remove(s.floodWater);
             if (audio.playSell) audio.playSell();
             flashToast(`Sold ${s.name} for ${price} gold.`);
           });
@@ -558,6 +670,51 @@ async function startGame(seed) {
     }
   }
 
+  // Pose the FIRST-PERSON weapon in front of the camera. Shown only on foot in
+  // first person (hidden at helm/gun and while dead). The cutlass sweeps on a
+  // melee swing; the pistol pops up (with recoil) while you've just fired and are
+  // reloading. Driven by _playerSwing, _reloadCd, _pistolRecoil.
+  function poseViewWeapon(dt) {
+    if (_pistolRecoil > 0) _pistolRecoil = Math.max(0, _pistolRecoil - dt * 4);
+    const showFP = controlMode === 'foot' && !_dead && !player.inWater && input.pointerLocked;
+    viewWeapon.visible = showFP;
+    if (!showFP) return;
+    // Use the ACTUAL view frame (look dir incl. pitch, camera right, screen up)
+    // so the weapon is rigidly glued to the screen and doesn't orbit/roll as you
+    // look around. (The earlier version reconstructed up with the wrong handedness,
+    // which made the hand swing about an axis.)
+    const eye = camera.getEyePos();
+    const look = camera.getLookDir();
+    const right = camera.getRightDir();
+    const up = camera.getScreenUp();
+    // Hold the hand down-right and slightly forward of the eye.
+    const pos = eye.clone()
+      .addScaledVector(look, 0.6)
+      .addScaledVector(right, 0.28)
+      .addScaledVector(up, -0.42 + _pistolRecoil * 0.12); // held low, bottom-right
+    viewWeapon.position.copy(pos);
+    // Base orientation: the weapon's local +Z aims along the look dir, +X = view
+    // right, +Y = view up — a true orthonormal frame, so no roll.
+    const q = quatFromBasis([right.x, right.y, right.z], [up.x, up.y, up.z], [look.x, look.y, look.z]);
+    viewWeapon.quaternion.set(q[0], q[1], q[2], q[3]);
+    // Pistol drawn while reloading (you fired it); else the cutlass is up.
+    const pistolOut = _reloadCd > 1.0;
+    viewWeapon._pistol.visible = pistolOut;
+    viewWeapon._cutlass.visible = !pistolOut;
+    // Cutlass swing: yaw the blade across the front of the view.
+    if (viewWeapon._cutlass.visible) {
+      const a = -1.3 * _playerSwing + 0.25;       // sweep across
+      const tilt = -0.5 * _playerSwing;            // dip on the chop
+      const sq = new Quat().setFromAxisAngle(new Vec3(0, 1, 0), a);
+      sq.multiply(new Quat().setFromAxisAngle(new Vec3(1, 0, 0), tilt));
+      viewWeapon._cutlass.quaternion.copy(sq);
+    }
+    // Pistol kick: tip the barrel up on recoil.
+    if (pistolOut) {
+      viewWeapon._pistol.quaternion.setFromAxisAngle(new Vec3(1, 0, 0), -0.6 * _pistolRecoil);
+    }
+  }
+
   // A throwaway pirate-y name for bought ships.
   function randomShipName() {
     const a = ['Black', 'Crimson', 'Salt', 'Gilded', 'Rogue', 'Storm', 'Iron', 'Bonny'];
@@ -572,6 +729,88 @@ async function startGame(seed) {
   // snap/teleport). They keep their AI off (they're in fleet.owned) and just get
   // positioned here. Reaching the cove auto-docks them.
   const _towed = []; // captured ships under tow, in chain order (nearest first)
+
+  // ============================ GRAPPLING HOOKS ==========================
+  // Throw a grappling line onto a nearby enemy ship ([G]); it hauls the two
+  // hulls together so you can walk across and board, and holds her alongside
+  // while the line is set. The rope is a thin stretched box drawn between the two
+  // ships. Cut it ([G] again) or it snaps when the target sinks / sails off.
+  let _grapple = null; // { target, rope, t } or null
+  function throwGrapple(targetShip) {
+    if (!targetShip) return;
+    const rope = new Mesh(geometryFromData(scene.device, boxData([0.08, 0.08, 1])),
+      new BasicMaterial({ color: 0x6b5836 }));
+    rope.frustumCulled = false;
+    scene.add(rope);
+    _grapple = { target: targetShip, rope, t: 0 };
+    flashToast(`Grapples away! Hauling ${targetShip.name} alongside — walk across to board.`);
+    if (audio.playUi) audio.playUi();
+  }
+  function cutGrapple() {
+    if (!_grapple) return;
+    if (_grapple.rope) scene.remove(_grapple.rope);
+    _grapple = null;
+  }
+  // [G]: throw grapples onto the nearest enemy ship within range, or cut the line
+  // if one's already set. You must be reasonably close (within ~a ship-length).
+  function toggleGrappleNearest() {
+    if (_grapple) { cutGrapple(); flashToast('Grapples cut loose.'); return; }
+    const me = activeShip || ship;
+    if (!me) return;
+    let best = null, bestD = Infinity;
+    for (const e of fleet.ships) {
+      if (!shipAfloat(e) || e.faction === 'player') continue;
+      const d = e.position.clone().sub(me.position).length();
+      const reach = (me.spec.length + e.spec.length) * 0.5 + 14;
+      if (d < reach && d < bestD) { bestD = d; best = e; }
+    }
+    if (!best) { flashToast('No ship close enough to grapple. Sail in closer.'); return; }
+    throwGrapple(best);
+  }
+  function updateGrapple(dt) {
+    if (!_grapple) return;
+    const me = activeShip || ship;
+    const tgt = _grapple.target;
+    if (!me || !shipAfloat(tgt) || !shipAfloat(me)) { cutGrapple(); return; }
+    _grapple.t += dt;
+    // Reel the target toward the side she's ACTUALLY on (the closest beam), not a
+    // fixed side — so you haul her in against whichever flank she's alongside.
+    const toTgt = tgt.position.clone().sub(me.position);
+    const side = toTgt.dot(me.right) >= 0 ? 1 : -1; // +1 starboard, -1 port
+    _grapple.side = side;
+    const off = me.right.clone().multiplyScalar(side * ((me.spec.beam + tgt.spec.beam) * 0.5 + 1.5));
+    const want = me.position.clone().add(off);
+    want.setLength(SEA_LEVEL);
+    const to = want.clone().sub(tgt.position);
+    const dist = to.length();
+    if (dist > 0.2) {
+      const step = Math.min(dist, dist * Math.min(1, dt * 0.8) + 2 * dt);
+      tgt.position.addScaledVector(to.multiplyScalar(1 / dist), step);
+      tgt.position.setLength(SEA_LEVEL);
+      tgt.dir.copy(tgt.position).normalize();
+    }
+    // If she sails too far (line parted) drop it.
+    if (me.position.clone().sub(tgt.position).length() > me.spec.length + tgt.spec.length + 30) { cutGrapple(); return; }
+    // Draw the rope between the two facing rails: OUR rail on the side she's on,
+    // and HER rail whose world position is NEAREST ours (robust to her heading —
+    // works whether she's alongside, bow-on, or angled).
+    const a = me.localToWorld(new Vec3(side * me.spec.beam * 0.5, me.deckLocalY() + 0.4, 0));
+    const bStar = tgt.localToWorld(new Vec3( tgt.spec.beam * 0.5, tgt.deckLocalY() + 0.4, 0));
+    const bPort = tgt.localToWorld(new Vec3(-tgt.spec.beam * 0.5, tgt.deckLocalY() + 0.4, 0));
+    const b = (bStar.clone().sub(a).lengthSq() <= bPort.clone().sub(a).lengthSq()) ? bStar : bPort;
+    const mid = a.clone().add(b).multiplyScalar(0.5);
+    const dir = b.clone().sub(a); const len = dir.length();
+    _grapple.rope.position.copy(mid);
+    if (len > 1e-3) {
+      dir.multiplyScalar(1 / len);
+      const upRef = mid.clone().normalize();
+      const right = new Vec3().crossVectors(upRef, dir).normalize();
+      const up2 = new Vec3().crossVectors(dir, right).normalize();
+      const q = quatFromBasis([right.x, right.y, right.z], [up2.x, up2.y, up2.z], [dir.x, dir.y, dir.z]);
+      _grapple.rope.quaternion.set(q[0], q[1], q[2], q[3]);
+      _grapple.rope.scale.set(1, 1, len);
+    }
+  }
 
   function startTow(s) {
     if (_towed.includes(s)) return;
@@ -661,11 +900,15 @@ async function startGame(seed) {
     for (const party of fleet.parties.values()) {
       for (const m of party.members) {
         if (m.dead) continue;
-        if (bodyHit(m.position, m.ship.up)) m.hurt(60); // a direct ball is fatal
+        if (bodyHit(m.position, m.ship.up)) {
+          combat.spawnBlood(m.position.clone().addScaledVector(m.ship.up, 0.9), m.ship.up, 2.0);
+          m.hurt(60); // a direct ball is fatal
+        }
       }
     }
     // Direct hit on the player.
     if (!_dead && bodyHit(player.position, player.up)) {
+      combat.spawnBlood(player.position.clone().addScaledVector(player.up, 1.0), player.up, 2.0);
       damagePlayer(45 + Math.random() * 25);
     }
   };
@@ -685,6 +928,8 @@ async function startGame(seed) {
     if (_atCove) dt = 0;
 
     camera.decayShake(dt);
+    wind.update(dt);
+    ship.wind = wind; // ensure the (possibly swapped) home ship reads the wind
 
     // Day/night.
     sunAngle += (Math.PI * 2 / SUN_PERIOD) * dt;
@@ -797,6 +1042,7 @@ async function startGame(seed) {
           void fwd;
         }
         if (input.consumeKey('KeyT')) toggleTowNearest(); // hitch/cut the nearest prize
+        if (input.consumeKey('KeyG')) toggleGrappleNearest(); // grapple/cut nearest enemy
         if (input.consumeClick())      { if (combat.fireBroadside(activeShip,  1, audio)) camera.addShake(0.35); } // LMB = left
         if (input.consumeRightClick()) { if (combat.fireBroadside(activeShip, -1, audio)) camera.addShake(0.35); } // RMB = right
         const scroll = input.consumeScroll();
@@ -847,7 +1093,12 @@ async function startGame(seed) {
           let parried = 0, struck = 0, anyKill = false;
           for (const m of inArc) {
             if (m.isSwinging && m.isSwinging()) { m.parried(); parried++; }
-            else { if (m.hurt(24 + Math.random() * 10)) anyKill = true; struck++; }
+            else {
+              const killed = m.hurt(24 + Math.random() * 10);
+              // Blood on every cut; a heavier gout on a kill.
+              combat.spawnBlood(m.position.clone().addScaledVector(player.up, 0.9), player.up, killed ? 2.0 : 1.0);
+              if (killed) anyKill = true; struck++;
+            }
           }
           if (parried && audio.playClash) audio.playClash(player.position);
           else if (struck && audio.playHit) audio.playHit(player.position);
@@ -857,7 +1108,7 @@ async function startGame(seed) {
         // ---- Pistol: ONE shot, then a LONG reload (powder + ramrod) — in practice
         // you fire once and switch to the cutlass. ----
         if (input.consumeRightClick() && _reloadCd <= 0) {
-          _reloadCd = 9.0; camera.addShake(0.18); // long muzzle-loader reload
+          _reloadCd = 9.0; camera.addShake(0.18); _pistolRecoil = 1; // long muzzle-loader reload
           const muzzle = player.position.clone().addScaledVector(player.up, 1.3);
           const look = camera.getForwardDir().clone();
           const tip = muzzle.clone().addScaledVector(look, 14);
@@ -867,6 +1118,7 @@ async function startGame(seed) {
           const hit = party ? party.nearestAlive(aim, 16) : null;
           if (hit) {
             const killed = hit.member.hurt(40 + Math.random() * 20);
+            combat.spawnBlood(hit.member.position.clone().addScaledVector(player.up, 0.9), player.up, killed ? 2.0 : 1.2);
             if (killed && party.cleared()) flashToast(`${onShip.name}'s deck is yours! [E] take her helm · [T] tow her.`);
           }
         }
@@ -897,6 +1149,7 @@ async function startGame(seed) {
       // [T] on foot: hitch/unhitch the nearest captured ship (you don't have to
       // be standing on her — just near her).
       if (input.pointerLocked && !paused && input.consumeKey('KeyT')) toggleTowNearest();
+      if (input.pointerLocked && !paused && input.consumeKey('KeyG')) toggleGrappleNearest();
       ship.setControls({ rudder: 0, sailDelta: 0 });
       runPlayerPhysics = true;
     }
@@ -937,6 +1190,7 @@ async function startGame(seed) {
     }
     player.mesh.visible = false;
     posePlayerBody(dt); // show your voxel pirate body + cutlass
+    poseViewWeapon(dt); // first-person weapon in front of the camera
 
     // Enemy ships + projectiles.
     // AI decides controls/firing, THEN the enemy ship integrates them.
@@ -948,9 +1202,38 @@ async function startGame(seed) {
     // drive it — which fought the player's helm input and jittered the boat.
     const steering = (controlMode === 'helm') ? activeShip : null;
     fleet.update(dt, audio, paused, steering, { player, dealDamage: damagePlayer });
+    if (!paused) updatePlayerCrews(dt);
     combat.update(dt);
+
+    // ---- Sharks + kraken ----
+    if (!paused) {
+      const focus = (activeShip || ship || player).position;
+      seaLife.setCenter(focus);
+      // Edible: the PLAYER, only while actually in the water (swimming/overboard)
+      // and alive. Sharks also feed on the floating corpses (added internally).
+      const edible = [];
+      if (!_dead && player.inWater && !player.onShip) {
+        edible.push({
+          pos: player.position, up: player.up,
+          onBite: () => { damagePlayer(22 + Math.random() * 16); camera.addShake(0.4); },
+        });
+      }
+      // Any foundering ship spills her crew (covers flood-sinks + cannon-sinks).
+      const allShips = [ship, ...fleet.ships, ...fleet.owned];
+      for (const s of allShips) if (s && s.sunk && !s._spilledCrew) spawnCrewIntoSea(s);
+      // The kraken lashes ships: a heavy hull hit + a knock to anyone aboard.
+      const onLash = (s, hitPos) => {
+        if (s.carveSphere) s.carveSphere(hitPos.clone().addScaledVector(s.position.clone().normalize(), 0.5), 2.6);
+        const res = s.damage ? s.damage(40) : false;
+        if (res === 'sunk' && s.beginSinking) s.beginSinking();
+        if (s === (activeShip || ship)) camera.addShake(0.7);
+        if (player.onShip === s && !_dead) damagePlayer(10 + Math.random() * 10);
+      };
+      seaLife.update(dt, edible, allShips.filter(s => s && !s.sunk && !s._removed), onLash);
+    }
     cove.update(dt, now / 1000);
     updateTow(dt); // drag captured prizes along behind you
+    updateGrapple(dt); // haul a grappled enemy alongside
 
     // ---- Cove arrival: when your active ship glides into the cove radius, dock.
     // Opens the cove menu ONCE. After you cast off it will NOT reopen until you
@@ -990,6 +1273,8 @@ async function startGame(seed) {
     // skip the wait and respawn immediately (also works to scuttle & restart any
     // time you're stuck — see below).
     if (_hitPulse > 0) _hitPulse = Math.max(0, _hitPulse - dt * 1.5);
+    if (_bloodFlash > 0) _bloodFlash = Math.max(0, _bloodFlash - dt * 1.1);
+    if (_bloodEl) _bloodEl.style.setProperty('--blood-alpha', _bloodFlash.toFixed(3));
     if (_dead) {
       _deathT += dt;
       // [R] skips the death-sink wait and respawns immediately.
@@ -1046,6 +1331,26 @@ async function startGame(seed) {
         parts.push(`<span class="${st}">${label[f]} ${r >= 0 ? '+' : ''}${r}</span>`);
       }
       _repEl.innerHTML = '⚑ ' + parts.join(' · ');
+    }
+
+    // Wind readout (Tab HUD): strength + your point of sail. An arrow shows the
+    // wind direction relative to the ship's bow; the % is how well she's sailing
+    // it (run downwind = fast, into the wind = slow). Helps you trim your course.
+    if (_windEl && document.body.classList.contains('hud-on')) {
+      const sref = activeShip || ship;
+      const down = wind.downwindAt(sref.position);
+      const fwd = sref.forward.clone(); const up = sref.position.clone().normalize();
+      fwd.addScaledVector(up, -fwd.dot(up));
+      const right = new Vec3().crossVectors(up, fwd);
+      let glyph = '•';
+      if (fwd.lengthSq() > 1e-4) {
+        fwd.normalize(); right.normalize();
+        const ang = Math.atan2(down.dot(right), down.dot(fwd)) * 180 / Math.PI;
+        glyph = Math.abs(ang) < 30 ? '↑ astern' : Math.abs(ang) > 150 ? '↓ ahead (beating)'
+          : ang > 0 ? '→ on the beam' : '← on the beam';
+      }
+      const eff = Math.round((sref._windFactor != null ? sref._windFactor : 1) * 100);
+      _windEl.innerHTML = `🌬 Wind ${wind.headingLabel()} · ${glyph} · sailing ${eff}%`;
     }
 
     // ---- Breath vignette: a blue closing-in tint as air runs low. Only really
@@ -1168,11 +1473,11 @@ async function startGame(seed) {
         }
         action = parts.join(' · ') || 'Her hold is empty';
       }
-      else if (controlMode === 'helm') { action = '[LMB] fire left · [RMB] fire right · [E] leave wheel'; persistent = false; }
+      else if (controlMode === 'helm') { action = '[LMB] fire left · [RMB] fire right · [G] grapple · [E] leave wheel'; persistent = false; }
       else if (controlMode === 'gun')  { action = '[LMB] fire cannon · [E] step away'; persistent = false; }
       else if (canTakeHelm)            action = '[E] take the wheel';
       else if (nearCannon)             action = '[E] man this cannon';
-      else if (alongside && !onEnemy && enemy)  action = 'Alongside! Walk across to board ' + enemy.name;
+      else if (alongside && !onEnemy && enemy)  action = 'Alongside! Walk across to board ' + enemy.name + ' · [G] grapple her fast';
       // Fade the helm/gun hint after 4s in that mode.
       const show = action && (persistent || _modeShownT < 4);
       actionEl.textContent = action;

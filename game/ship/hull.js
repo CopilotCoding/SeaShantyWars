@@ -29,23 +29,25 @@ const TRIM_COL   = 0x3a2a18;
 // (ships ride high out of the water). `cannonsPerSide` is the UPPER-deck battery;
 // `lowerGunsPerSide` adds a second gun row down at the waterline (lower gun deck).
 export const SHIP_SPECS = {
-  // --- Tier 0: tiny & fast scouts ---
+  // --- Tier 0: tiny & fast scouts. Single-battery boats (no lower gun deck, no
+  // hold) — SHORT hulls: low freeboard + stubby masts, but they float at the same
+  // waterline as everything else (normal draft). ---
   cutter: {
-    name: 'Cutter', tier: 0, length: 11, beam: 4.4, depth: 2.6, deckY: 2.4,
-    mastH: 9, masts: [{ z: 0.5 }], crew: 3, hp: 220, speed: 1.15,
+    name: 'Cutter', tier: 0, length: 11, beam: 4.4, depth: 2.6, deckY: 1.8,
+    mastH: 8, masts: [{ z: 0.5 }], crew: 3, hp: 220, speed: 1.15,
     cannonsPerSide: 2, lowerGunsPerSide: 0,
   },
-  // --- Tier 1: small single-masted ---
+  // --- Tier 1: small single-masted. Short hull, top-deck guns only. ---
   sloop: {
-    name: 'Sloop', tier: 1, length: 14, beam: 5.2, depth: 3.0, deckY: 2.8,
-    mastH: 11, masts: [{ z: 0.5 }], crew: 4, hp: 320, speed: 1.0,
-    cannonsPerSide: 2, lowerGunsPerSide: 2,
+    name: 'Sloop', tier: 1, length: 14, beam: 5.2, depth: 3.0, deckY: 2.0,
+    mastH: 10, masts: [{ z: 0.5 }], crew: 4, hp: 320, speed: 1.0,
+    cannonsPerSide: 2, lowerGunsPerSide: 0,
   },
-  // --- Tier 2: nimble two-master ---
+  // --- Tier 2: nimble two-master. Short, single-battery hull. ---
   schooner: {
-    name: 'Schooner', tier: 2, length: 17, beam: 5.8, depth: 3.2, deckY: 3.1,
-    mastH: 13, masts: [{ z: 3 }, { z: -3 }], crew: 6, hp: 440, speed: 1.02,
-    cannonsPerSide: 3, lowerGunsPerSide: 2,
+    name: 'Schooner', tier: 2, length: 17, beam: 5.8, depth: 3.2, deckY: 2.3,
+    mastH: 12, masts: [{ z: 3 }, { z: -3 }], crew: 6, hp: 440, speed: 1.02,
+    cannonsPerSide: 3, lowerGunsPerSide: 0,
   },
   // --- Tier 3: workhorse two-master ---
   brig: {
